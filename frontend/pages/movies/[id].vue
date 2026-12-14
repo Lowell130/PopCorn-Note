@@ -138,7 +138,7 @@
 
                     <!-- Overlay Controls -->
                     <div 
-                      class="absolute inset-0 z-20 flex items-end justify-center pb-8 transition-opacity duration-300 pointer-events-none bg-gradient-to-t from-black/60 via-transparent to-transparent"
+                      class="absolute inset-0 z-20 flex items-end justify-center pb-16 transition-opacity duration-300 pointer-events-none bg-gradient-to-t from-black/60 via-transparent to-transparent"
                       :class="showControls ? 'opacity-100' : 'opacity-0'"
                     >
                        <!-- Centered Control Pill -->

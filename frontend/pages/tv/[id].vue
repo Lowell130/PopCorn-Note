@@ -217,7 +217,7 @@
 
                     <!-- Overlay Controls (Visible on mouse move) -->
                     <div 
-                      class="absolute inset-0 z-20 flex items-end justify-center pb-8 transition-opacity duration-300 pointer-events-none bg-gradient-to-t from-black/60 via-transparent to-transparent"
+                      class="absolute inset-0 z-20 flex items-end justify-center pb-16 transition-opacity duration-300 pointer-events-none bg-gradient-to-t from-black/60 via-transparent to-transparent"
                       :class="showControls ? 'opacity-100' : 'opacity-0'"
                     >
                        
@@ -580,7 +580,8 @@ watch(
 watch(
   selectedSeason,
   async (newSeason, oldSeason) => {
-    if (!newSeason) return
+    if (!newSeason || !initializedSeasons.value) return
+    selectedEpisode.value = null
     await loadEpisodes()
     if (oldSeason !== undefined && oldSeason !== newSeason) {
       if (newSeason > oldSeason) {
@@ -606,18 +607,18 @@ async function loadEpisodes() {
     : (episodes.value[0]?.episode_number ?? 1)
 }
 
-const playerUrl = computed(() => {
-  if (!initializedSeasons.value) return null
-  const id = item.value?.tmdb_id
-  const s = selectedSeason.value
-  const e = selectedEpisode.value
-  if (!id || !s || !e) return null
-  let url = `https://vixsrc.to/tv/${id}/${s}/${e}?lang=it`
-  if (autoplayEnabled.value) {
-    url += '&autoplay=1'
-  }
-  return url
-})
+const playerIframe = ref(null)
+const playerUrl = ref(null)
+// Il toggle vale dal prossimo caricamento, senza riavviare la puntata corrente.
+watch(
+  [initializedSeasons, () => item.value?.tmdb_id, selectedSeason, selectedEpisode],
+  ([ready, id, season, episode]) => {
+    playerUrl.value = ready && id && season && episode
+      ? `https://vixsrc.to/tv/${id}/${season}/${episode}/?lang=it&autoplay=${autoplayEnabled.value}`
+      : null
+  },
+  { immediate: true }
+)
 
 const tmdbIdNum = computed(() => {
   const x = item.value?.tmdb_id
@@ -636,17 +637,16 @@ function goToLastWatched() {
 
 async function markCurrentAsWatched() {
   if (!item.value?.id) return
+  const season = Number(selectedSeason.value)
+  const episode = Number(selectedEpisode.value)
   savingProgress.value = true
   try {
     const updated = await apiFetch(`/movies/${item.value.id}/progress`, {
       method: 'PUT',
-      body: { 
-        season: Number(selectedSeason.value), 
-        episode: Number(selectedEpisode.value) 
-      }
+      body: { season, episode }
     })
     item.value = updated
-    toast?.show?.('success', `Segnato S${selectedSeason.value} • E${selectedEpisode.value} come visto`)
+    toast?.show?.('success', `Segnato S${season} • E${episode} come visto`)
   } catch (e) {
     console.error(e)
     toast?.show?.('error', 'Errore durante il salvataggio del progresso')
@@ -775,73 +775,38 @@ onUnmounted(() => {
 })
 
 
+let completedFrame = null
+
 function handlePlayerMessage(event) {
-  let data = event.data
-  
-  // Log di debug in console per facilitare l'analisi dei messaggi del player
-  console.log("PopCornNote - Messaggio ricevuto dal player:", data)
+  const frame = playerIframe.value
+  if (!frame || !event.source || event.origin !== 'https://vixsrc.to') return
+  // VixSrc incorpora il video in un secondo iframe.
+  if (event.source !== frame.contentWindow && event.source.parent !== frame.contentWindow) return
 
-  // Gestione stringhe JSON o stringhe semplici
-  if (typeof data === 'string') {
+  let message = event.data
+  if (typeof message === 'string') {
     try {
-      data = JSON.parse(data)
-    } catch (e) {
-      // Se non è JSON, potrebbe essere una stringa diretta come "ended", "videoEnded" o "vidsrc_ended"
-      if (data === 'ended' || data === 'videoEnded' || data === 'vidsrc_ended') {
-        console.log("PopCornNote - Rilevata fine video (stringa):", data)
-        handleEpisodeEnded()
-        return
-      }
+      message = JSON.parse(message)
+    } catch {
+      return
     }
   }
+  if (message?.type !== 'PLAYER_EVENT') return
+  // La documentazione usa data.event, il player incorporato invia event.event.
+  const name = message.data?.event ?? message.event?.event
+  if (name === 'play') completedFrame = null
+  if (name !== 'ended' || completedFrame === frame) return
+  completedFrame = frame
 
-  // Estrae l'evento da diversi possibili formati di oggetto
-  const eventName = data?.event || data?.data?.event || data?.type
-
-  if (
-    eventName === 'ended' ||
-    eventName === 'videoEnded' ||
-    eventName === 'vidsrc_ended' ||
-    (data?.type === 'PLAYER_EVENT' && data?.data?.event === 'ended')
-  ) {
-    console.log("PopCornNote - Rilevata fine video (oggetto):", data)
-    handleEpisodeEnded()
-  }
-}
-
-
-async function handleEpisodeEnded() {
-  // 1. Segna come visto
-  await markCurrentAsWatched()
-  
-  // Se l'autoplay è disabilitato, ci fermiamo qui (dopo aver salvato il progresso)
+  // Il salvataggio cattura stagione ed episodio prima del primo await.
+  void markCurrentAsWatched()
   if (!autoplayEnabled.value) return
-
-  // 2. Calcola prossimo episodio
-  const currentEpNum = Number(selectedEpisode.value)
-  const currentSeasonNum = Number(selectedSeason.value)
-  
-  // Cerca nell'array episodi corrente se c'è un successivo
-  const nextInSeason = episodes.value.find(e => Number(e.episode_number) === currentEpNum + 1)
-  
-  if (nextInSeason) {
-    // Caso semplice: prossimo episodio nella stessa stagione
-    toast?.show?.('info', `Riproduzione episodio successivo: S${currentSeasonNum} E${nextInSeason.episode_number}`, 3000)
-    selectedEpisode.value = Number(nextInSeason.episode_number)
+  if (canNext.value) {
+    nextEpisode()
   } else {
-    // Caso fine stagione: cerchiamo la prossima stagione
-    const nextSeasNum = currentSeasonNum + 1
-    const nextSeasonExists = seasons.value.find(s => Number(s.season_number) === nextSeasNum)
-    
-    if (nextSeasonExists) {
-      toast?.show?.('info', `Inizio prossima stagione: S${nextSeasNum}`, 3000)
-      selectedSeason.value = nextSeasNum
-    } else {
-      toast?.show?.('success', 'Hai completato la serie!', 5000)
-    }
+    toast?.show?.('success', 'Hai completato la serie!', 5000)
   }
 }
-
 
 function handleUpdated(updatedItem) {
   item.value = updatedItem
