@@ -4,6 +4,7 @@ from app.config import settings
 from app.dependencies import get_current_user
 import httpx
 import asyncio
+from time import monotonic
 from app.db import db
 import re
 from typing import Optional
@@ -26,6 +27,116 @@ def ensure_api_key():
     if not settings.TMDB_API_KEY:
         raise HTTPException(status_code=500, detail="TMDb API key non configurata")
 
+_catalog_lock = asyncio.Lock()
+_catalog_ids = None
+_catalog_expiry = 0
+
+
+async def italian_movies():
+    """Cache per processo. Riprova dopo un minuto se il catalogo è irraggiungibile."""
+    global _catalog_ids, _catalog_expiry
+    async with _catalog_lock:
+        if monotonic() < _catalog_expiry:
+            return _catalog_ids
+        try:
+            async with httpx.AsyncClient(timeout=10, follow_redirects=True) as client:
+                response = await client.get("https://vixsrc.to/api/list/movie?lang=it")
+                response.raise_for_status()
+                ids = {int(row["tmdb_id"]) for row in response.json()
+                       if isinstance(row, dict) and str(row.get("tmdb_id")).isdigit()}
+                if not ids:
+                    raise ValueError("Catalogo vuoto")
+        except (httpx.HTTPError, ValueError, TypeError):
+            _catalog_ids = None
+            _catalog_expiry = monotonic() + 60
+        else:
+            _catalog_ids = ids
+            _catalog_expiry = monotonic() + 3600
+        return _catalog_ids
+
+
+async def annotate_movies(results, user):
+    if not results:
+        return
+    query = {"user_id": str(user["_id"]), "kind": {"$in": ["movie", None]},
+             "tmdb_id": {"$in": [r["id"] for r in results]}}
+    catalog, library = await asyncio.gather(
+        italian_movies(), db["movies"].distinct("tmdb_id", query)
+    )
+    owned = set(library)
+    for row in results:
+        row["in_library"] = row["id"] in owned
+        row["available"] = None if catalog is None else row["id"] in catalog
+
+
+async def person_request(client, path, **params):
+    try:
+        response = await client.get(f"{BASE}/{path}", params={
+            "api_key": settings.TMDB_API_KEY, "language": "it-IT", **params
+        })
+        response.raise_for_status()
+        return response.json()
+    except (httpx.HTTPError, ValueError):
+        raise HTTPException(502, "Ricerca persone TMDB non disponibile. Riprova.") from None
+
+
+@router.get("/people")
+async def search_people(q: str = Query(..., min_length=2, max_length=100),
+                        user=Depends(get_current_user)):
+    ensure_api_key()
+    async with httpx.AsyncClient(timeout=12) as client:
+        data = await person_request(client, "search/person", query=q.strip(), include_adult="false")
+    return [{"id": p["id"], "name": p["name"],
+             "photo": "https://image.tmdb.org/t/p/w92" + p["profile_path"] if p.get("profile_path") else None,
+             "known": [m.get("title") or m.get("name") for m in p.get("known_for", [])[:3]]}
+            for p in data["results"] if not p.get("adult")]
+
+
+def movie_credits(data, directing):
+    movies = {}
+    for film in data.get("crew" if directing else "cast", []):
+        if directing and film.get("job") != "Director":
+            continue
+        if film.get("adult") or not film.get("id") or not film.get("title"):
+            continue
+        movies[film["id"]] = film
+    return movies
+
+
+@router.get("/filmography")
+async def filmography(actors: str = Query("", pattern=r"^([1-9][0-9]{0,9}(,[1-9][0-9]{0,9}){0,3})?$"),
+                      director: Optional[int] = Query(None, ge=1), user=Depends(get_current_user)):
+    ensure_api_key()
+    roles = [(int(i), False) for i in actors.split(",") if i]
+    if director:
+        roles.append((director, True))
+    if not roles:
+        raise HTTPException(422, "Seleziona almeno una persona")
+    ids = list(dict.fromkeys(i for i, _ in roles))
+    async with httpx.AsyncClient(timeout=15) as client:
+        responses = await asyncio.gather(*(
+            person_request(client, f"person/{i}/movie_credits") for i in ids
+        ))
+    credits = dict(zip(ids, responses))
+    lists = [movie_credits(credits[i], directing) for i, directing in roles]
+    common = set.intersection(*(set(group) for group in lists))
+    results = [movie_result(film, "movie") for i, film in lists[0].items() if i in common]
+    await annotate_movies(results, user)
+    return results
+
+
+def movie_result(item, kind):
+    date = item.get("release_date" if kind == "movie" else "first_air_date")
+    return {
+        "id": item["id"], "tmdb_id": item["id"], "kind": kind,
+        "title": item.get("title" if kind == "movie" else "name"),
+        "release_date": date, "release_year": safe_release_year(date),
+        "poster_url": "https://image.tmdb.org/t/p/w92" + item["poster_path"] if item.get("poster_path") else None,
+        "overview": item.get("overview"), "vote_average": item.get("vote_average"),
+        "popularity": item.get("popularity"), "director": None,
+    }
+
+
 # -------------------------
 # SEARCH (film o serie)
 # -------------------------
@@ -34,6 +145,7 @@ async def tmdb_search(
     q: str = Query(..., min_length=1),
     type: str = Query("movie", pattern="^(movie|tv)$"),
     page: int = Query(1, ge=1, le=50),
+    availability: bool = False,
     user=Depends(get_current_user)
 ):
     """
@@ -58,36 +170,9 @@ async def tmdb_search(
             raise HTTPException(status_code=r.status_code, detail=r.text)
         data = r.json()
 
-        raw_results = data.get("results") or []
-        results = []
-        for item in raw_results:
-            tmdb_id = item.get("id")
-            if not tmdb_id:
-                continue
-
-            if type == "movie":
-                title = item.get("title")
-                date_ = item.get("release_date")
-            else:
-                title = item.get("name")
-                date_ = item.get("first_air_date")
-
-            release_year = safe_release_year(date_)
-            poster_url = f"https://image.tmdb.org/t/p/w92{item['poster_path']}" if item.get("poster_path") else None
-
-            results.append({
-                "id": tmdb_id,
-                "kind": type,
-                "title": title,
-                "release_date": date_,
-                "release_year": release_year,
-                "poster_url": poster_url,
-                "overview": item.get("overview") or None,
-                "vote_average": item.get("vote_average"),
-                "tmdb_id": tmdb_id,
-                "director": None, # Rimossa chiamata sub-dettagli per evitare overhead di rete
-            })
-
+    results = [movie_result(item, type) for item in data.get("results", []) if item.get("id")]
+    if availability and type == "movie":
+        await annotate_movies(results, user)
     return {
         "page": data.get("page", 1),
         "total_pages": data.get("total_pages", 1),

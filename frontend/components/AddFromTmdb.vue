@@ -44,8 +44,14 @@
         </button>
       </div>
 
-      <!-- Search bar input -->
-      <div class="flex gap-2">
+      <div v-if="searchType === 'movie'" class="flex rounded-xl bg-black/20 p-1" aria-label="Ricerca film" role="group">
+        <button v-for="(label, key) in modes" :key="key" :aria-pressed="mode === key"
+          class="flex-1 rounded-lg py-2 text-sm font-semibold transition"
+          :class="mode === key ? 'bg-purple-500/25 text-purple-200' : 'text-gray-400 hover:text-white'"
+          @click="mode = key">{{ label }}</button>
+      </div>
+      <TmdbPeoplePicker v-if="byPerson" v-model:people="people" :role="mode" />
+      <div v-else class="flex gap-2">
         <input
           v-model.trim="q"
           :placeholder="searchType === 'movie' ? 'Cerca un film da aggiungere...' : 'Cerca una serie TV da aggiungere...'"
@@ -60,12 +66,38 @@
         </button>
       </div>
 
+      <div v-if="searchType === 'movie'" class="space-y-3 text-left text-xs text-gray-300">
+        <div class="flex flex-wrap gap-x-5 gap-y-2">
+          <label class="flex items-center gap-2"><input v-model="onlyAvailable" type="checkbox" class="accent-purple-500">Solo disponibili su VixSrc</label>
+          <label class="flex items-center gap-2"><input v-model="hideOwned" type="checkbox" class="accent-purple-500">Nascondi quelli già in libreria</label>
+        </div>
+        <div v-if="byPerson && people.length" class="flex flex-wrap gap-2 items-end">
+          <label class="flex flex-col gap-1 flex-1">Ordina per
+            <select v-model="sort" class="bg-gray-900 rounded-lg border border-white/10 p-2 text-white">
+              <option value="popular">Popolarità</option>
+              <option value="new">Più recenti</option>
+              <option value="old">Più vecchi</option>
+              <option value="rating">Voto TMDB</option>
+              <option value="title">Titolo A–Z</option>
+            </select>
+          </label>
+          <label class="flex flex-col gap-1">Dal
+            <input v-model.number="fromYear" type="number" placeholder="Anno" min="1870" max="9999" class="w-20 p-2 rounded-lg bg-white/5 border border-white/10">
+          </label>
+          <label class="flex flex-col gap-1">Al
+            <input v-model.number="toYear" type="number" placeholder="Anno" min="1870" max="9999" class="w-20 p-2 rounded-lg bg-white/5 border border-white/10">
+          </label>
+        </div>
+        <p v-if="unknown" class="text-amber-300">Catalogo VixSrc non disponibile. Disponibilità sconosciuta, filtro sospeso.</p>
+        <p v-if="showResults && byPerson" aria-live="polite">{{ filtered.length }} film su {{ rows.length }} nella filmografia selezionata</p>
+        <p v-else-if="showResults && (hideOwned || onlyAvailable)">I filtri si applicano alla pagina TMDB corrente.</p>
+      </div>
       <!-- States (Loading / Error / Empty) -->
       <ul v-if="loading" class="space-y-3">
         <SearchResultSkeleton v-for="n in 3" :key="n" />
       </ul>
       <div v-if="error" class="text-sm text-red-400 font-semibold text-left">Errore: {{ error }}</div>
-      <div v-if="!loading && !error && searched && results.length === 0" class="text-sm text-gray-500 text-left">Nessun risultato trovato.</div>
+      <div v-if="showResults && !results.length" class="text-sm text-gray-500 text-left">Nessun risultato trovato.</div>
 
       <!-- Results Grid list -->
       <ul
@@ -118,7 +150,13 @@
                 </span>
               </div>
 
-              <div class="text-xs text-gray-400 mt-1">
+              <div v-if="r.kind === 'movie'" class="mt-1 flex flex-wrap gap-2 text-xs">
+                <span :class="r.available ? 'text-emerald-300' : 'text-gray-400'">
+                  {{ r.available == null ? 'VixSrc da verificare' : r.available ? 'Disponibile su VixSrc' : 'Assente dal catalogo VixSrc IT' }}
+                </span>
+                <span v-if="r.in_library" class="text-sky-300">In libreria</span>
+              </div>
+              <div v-if="r.director" class="text-xs text-gray-400 mt-1">
                 <span class="text-gray-500 mr-1">Regia:</span>
                 <span class="font-semibold text-white">
                   {{ r.director || '—' }}
@@ -134,9 +172,9 @@
             <div class="flex flex-col sm:flex-row sm:items-center sm:justify-end gap-2 mt-2 pt-2 border-t border-white/5">
               <!-- Add button -->
               <button
-                @click="pick(r)"
+                v-if="!r.in_library" @click="pick(r)"
                 class="inline-flex items-center justify-center gap-1.5 text-xs font-bold px-4 py-2 rounded-xl bg-green-500/10 border border-green-500/20 text-green-300 hover:bg-green-500/20 disabled:opacity-60 w-full sm:w-auto cursor-pointer transition shadow-sm shadow-green-500/5"
-                :disabled="loadingPickKey === `${r.kind}-${r.id}`"
+                :disabled="!!loadingPickKey"
               >
                 <template v-if="loadingPickKey !== `${r.kind}-${r.id}`">
                   <svg class="w-3.5 h-3.5" viewBox="0 0 20 20" fill="currentColor">
@@ -220,62 +258,85 @@ const toast = useToast?.()
 const q = ref('')
 const searchType = ref('movie')
 
-const results = ref([])
+const modes = { title: 'Titolo', actor: 'Attore', director: 'Regista' }
+const mode = ref('title')
+const byPerson = computed(() => mode.value !== 'title')
+const people = ref([])
+const rows = ref([])
 const loading = ref(false)
 const error = ref('')
 const searched = ref(false)
 const resultsTop = ref(null)
-
-const showResults = ref(false)
+const showResults = computed(() => searched.value && !loading.value && !error.value)
 const loadingPickKey = ref(null)
-
+const onlyAvailable = ref(false)
+const hideOwned = ref(false)
+const fromYear = ref('')
+const toYear = ref('')
+const sort = ref('popular')
 const page = ref(1)
-const totalPages = ref(1)
-
-// Live Autocomplete Debounce Watcher
-let debounceTimer = null
-watch(q, (newVal) => {
-  if (debounceTimer) clearTimeout(debounceTimer)
-  
-  const query = newVal.trim()
-  if (query.length < 3) {
-    if (query.length === 0) {
-      results.value = []
-      showResults.value = false
-      searched.value = false
+const titlePages = ref(1)
+const pageSize = 20
+const unknown = computed(() => searchType.value === 'movie' && rows.value.some(r => r.available == null))
+const filtered = computed(() => {
+  if (searchType.value === 'tv') return rows.value
+  const films = rows.value.filter(r =>
+    (!hideOwned.value || !r.in_library) &&
+    (!onlyAvailable.value || unknown.value || r.available) &&
+    (!byPerson.value || ((!fromYear.value || r.release_year >= fromYear.value) &&
+      (!toYear.value || (r.release_year && r.release_year <= toYear.value)))))
+  if (!byPerson.value) return films
+  return films.sort((a, b) => {
+    switch (sort.value) {
+      case 'title': return a.title.localeCompare(b.title, 'it')
+      case 'rating': return (b.vote_average || 0) - (a.vote_average || 0)
+      case 'new': return (b.release_date || '').localeCompare(a.release_date || '')
+      case 'old': return (a.release_date || '9999').localeCompare(b.release_date || '9999')
+      default: return (b.popularity || 0) - (a.popularity || 0)
     }
-    return
-  }
+  })
+})
+const totalPages = computed(() => byPerson.value
+  ? Math.max(1, Math.ceil(filtered.value.length / pageSize)) : titlePages.value)
+const results = computed(() => byPerson.value
+  ? filtered.value.slice((page.value - 1) * pageSize, page.value * pageSize) : filtered.value)
 
-  debounceTimer = setTimeout(() => {
-    doSearch(1)
-  }, 350) // 350ms delay
+watch([sort, fromYear, toYear, onlyAvailable, hideOwned], () => {
+  if (byPerson.value) page.value = 1
+})
+watch(totalPages, count => { if (page.value > count) page.value = count })
+
+let debounceTimer, controller
+function resetSearch() {
+  clearTimeout(debounceTimer)
+  controller?.abort()
+  loading.value = false
+  error.value = ''
+  searched.value = false
+  rows.value = []
+  page.value = 1
+  titlePages.value = 1
+}
+onBeforeUnmount(resetSearch)
+watch([q, searchType, byPerson, people], () => {
+  resetSearch()
+  if (byPerson.value) {
+    if (people.value.length) doSearch()
+  } else if (q.value.trim().length >= 3) {
+    debounceTimer = setTimeout(() => doSearch(), 350)
+  }
 })
 
 function toFixed1(v){ const n=Number(v); return Number.isFinite(n) ? n.toFixed(1) : v }
 
 function setType(t) {
-  if (t !== searchType.value) {
-    searchType.value = t
-    results.value = []
-    showResults.value = false
-    error.value = ''
-    page.value = 1
-    totalPages.value = 1
-    if (q.value.trim().length >= 3) {
-      doSearch(1)
-    }
-  }
+  if (t === searchType.value) return
+  mode.value = 'title'
+  searchType.value = t
 }
 
 function close() {
-  results.value = []
-  q.value = ''
-  error.value = ''
-  searched.value = false
-  showResults.value = false
-  page.value = 1
-  totalPages.value = 1
+  resetSearch()
   emit('close')
 }
 
@@ -295,34 +356,40 @@ function scrollToResultsTop() {
 function changePage(newPage) {
   if (loading.value) return
   scrollToResultsTop()
-  doSearch(newPage)
+  if (byPerson.value) page.value = newPage
+  else doSearch(newPage)
 }
 
 async function doSearch(goToPage = 1) {
-  error.value = ''
-  searched.value = true
-  results.value = []
-  showResults.value = false
-
-  if (!q.value.trim()) {
+  resetSearch()
+  if (!byPerson.value && !q.value.trim()) {
     error.value = 'Inserisci un titolo'
     return
   }
-
+  controller = new AbortController()
+  const { signal } = controller
   loading.value = true
   try {
-    const data = await apiFetch('/tmdb/search', {
-      query: { q: q.value.trim(), type: searchType.value, page: goToPage }
-    })
-    page.value = data?.page || goToPage
-    totalPages.value = data?.total_pages || 1
-    results.value = Array.isArray(data?.results) ? data.results : []
-    showResults.value = results.value.length > 0
+    if (byPerson.value) {
+      const actors = people.value.filter(p => p.role === 'actor').map(p => p.id).join(',')
+      const director = people.value.find(p => p.role === 'director')?.id
+      const data = await apiFetch('/tmdb/filmography', { query: { actors, director }, signal })
+      if (signal.aborted) return
+      rows.value = data
+    } else {
+      const data = await apiFetch('/tmdb/search', {
+        query: { q: q.value.trim(), type: searchType.value, page: goToPage, availability: true }, signal
+      })
+      if (signal.aborted) return
+      titlePages.value = Math.min(data.total_pages || 1, 50)
+      page.value = data.page || goToPage
+      rows.value = data.results
+    }
+    searched.value = true
   } catch (e) {
-    console.error('[TMDb] search error:', e)
-    error.value = e?.response?._data?.detail || e?.message || 'Errore sconosciuto'
+    if (!signal.aborted) error.value = e?.response?._data?.detail || 'Ricerca non disponibile. Riprova.'
   } finally {
-    loading.value = false
+    if (!signal.aborted) loading.value = false
   }
 }
 
@@ -359,11 +426,13 @@ async function pick (item) {
       body
     })
 
+    item.in_library = true
     emit('added', saved)
     toast?.show?.('success', `"${saved.title}" aggiunto alla tua lista`)
-    close()
+    if (!byPerson.value) close()
   } catch (e) {
     if (e?.response?.status === 409) {
+      item.in_library = true
       toast?.show?.('error', 'Questo titolo è già presente nella tua collezione!')
     } else {
       console.error('[TMDb] details/save error:', e)
